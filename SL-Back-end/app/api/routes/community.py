@@ -356,26 +356,34 @@ async def get_comments(
     current_user: Optional[User] = Depends(get_current_user_optional),
     db: AsyncSession = Depends(get_db)
 ):
-    """댓글 목록 조회 (대댓글 포함)"""
+    """댓글 목록 조회 (대댓글 포함) - 최적화: 한 번에 모든 댓글 로드"""
     try:
-        # 댓글 조회 (최상위 댓글만)
-        query = select(CommunityComment, User).join(
+        # 1. 게시글의 모든 댓글을 한 번에 조회 (parent_comment_id 상관없이 전체)
+        all_comments_query = select(CommunityComment, User).join(
             User, User.user_id == CommunityComment.user_id
         ).where(
-            and_(
-                CommunityComment.post_id == post_id,
-                CommunityComment.parent_comment_id.is_(None)
-            )
+            CommunityComment.post_id == post_id
         ).order_by(CommunityComment.created_at)
 
-        result = await db.execute(query)
-        rows = result.all()
+        result = await db.execute(all_comments_query)
+        all_comment_rows = result.all()
 
-        # 댓글 변환 (재귀적으로 대댓글 로드)
-        comments = []
-        for comment, user in rows:
-            comment_item = await _build_comment_tree(comment, user, current_user, db)
-            comments.append(comment_item)
+        # 2. 현재 사용자의 좋아요 정보를 한 번에 조회
+        liked_comment_ids = set()
+        if current_user:
+            comment_ids = [comment.comment_id for comment, _ in all_comment_rows]
+            if comment_ids:
+                likes_query = select(CommunityCommentLike.comment_id).where(
+                    and_(
+                        CommunityCommentLike.comment_id.in_(comment_ids),
+                        CommunityCommentLike.user_id == current_user.user_id
+                    )
+                )
+                likes_result = await db.execute(likes_query)
+                liked_comment_ids = {row[0] for row in likes_result.all()}
+
+        # 3. 메모리에서 트리 구조 생성
+        comments = _build_comment_tree_optimized(all_comment_rows, liked_comment_ids, current_user)
 
         return CommentListResponse(
             comments=comments,
@@ -386,56 +394,64 @@ async def get_comments(
         logger.error(f"댓글 목록 조회 실패: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
+def _build_comment_tree_optimized(
+    all_comment_rows: List[tuple],
+    liked_comment_ids: set,
+    current_user: Optional[User]
+) -> List[CommentItem]:
+    """
+    댓글 트리 구조 생성 (최적화 버전)
 
-async def _build_comment_tree(
-    comment: CommunityComment,
-    user: User,
-    current_user: Optional[User],
-    db: AsyncSession
-) -> CommentItem:
-    """댓글 트리 구조 생성 (재귀)"""
-    # 좋아요 여부 확인
-    is_liked = False
-    if current_user:
-        like_query = select(CommunityCommentLike).where(
-            and_(
-                CommunityCommentLike.comment_id == comment.comment_id,
-                CommunityCommentLike.user_id == current_user.user_id
-            )
+    기존 방식: O(N^2) - 각 댓글마다 DB 조회 (재귀)
+    개선 방식: O(N) - 한 번에 모든 댓글 로드 후 메모리에서 트리 구성
+
+    Args:
+        all_comment_rows: 모든 댓글과 작성자 정보 (comment, user) 튜플 리스트
+        liked_comment_ids: 현재 사용자가 좋아요한 댓글 ID 집합
+        current_user: 현재 사용자
+
+    Returns:
+        최상위 댓글 리스트 (대댓글은 replies에 포함)
+    """
+    # 1. comment_id -> CommentItem 매핑 생성
+    comment_map = {}
+    root_comments = []
+
+    for comment, user in all_comment_rows:
+        is_liked = comment.comment_id in liked_comment_ids
+
+        comment_item = CommentItem(
+            comment_id=comment.comment_id,
+            post_id=comment.post_id,
+            content=comment.content,
+            author_nickname=user.nickname if not comment.is_anonymous else None,
+            author_id=str(comment.user_id) if current_user and comment.user_id == current_user.user_id else None,
+            is_anonymous=comment.is_anonymous,
+            parent_comment_id=comment.parent_comment_id,
+            like_count=comment.like_count,
+            is_liked=is_liked,
+            created_at=comment.created_at,
+            updated_at=comment.updated_at,
+            replies=[]  # 나중에 채워질 예정
         )
-        like_result = await db.execute(like_query)
-        is_liked = like_result.scalar_one_or_none() is not None
 
-    # 대댓글 조회
-    reply_query = select(CommunityComment, User).join(
-        User, User.user_id == CommunityComment.user_id
-    ).where(
-        CommunityComment.parent_comment_id == comment.comment_id
-    ).order_by(CommunityComment.created_at)
+        comment_map[comment.comment_id] = comment_item
 
-    reply_result = await db.execute(reply_query)
-    reply_rows = reply_result.all()
+        # 2. 최상위 댓글(parent_comment_id가 None)은 root_comments에 추가
+        if comment.parent_comment_id is None:
+            root_comments.append(comment_item)
 
-    # 대댓글 재귀 처리
-    replies = []
-    for reply_comment, reply_user in reply_rows:
-        reply_item = await _build_comment_tree(reply_comment, reply_user, current_user, db)
-        replies.append(reply_item)
+    # 3. 대댓글을 부모 댓글의 replies에 추가
+    for comment, user in all_comment_rows:
+        if comment.parent_comment_id is not None:
+            parent = comment_map.get(comment.parent_comment_id)
+            if parent:
+                child = comment_map.get(comment.comment_id)
+                if child:
+                    parent.replies.append(child)
 
-    return CommentItem(
-        comment_id=comment.comment_id,
-        post_id=comment.post_id,
-        content=comment.content,
-        author_nickname=user.nickname if not comment.is_anonymous else None,
-        author_id=str(comment.user_id) if current_user and comment.user_id == current_user.user_id else None,
-        is_anonymous=comment.is_anonymous,
-        parent_comment_id=comment.parent_comment_id,
-        like_count=comment.like_count,
-        is_liked=is_liked,
-        created_at=comment.created_at,
-        updated_at=comment.updated_at,
-        replies=replies
-    )
+    return root_comments
+
 
 
 @router.post("/posts/{post_id}/comments", response_model=CommentItem)
