@@ -6,6 +6,7 @@
 """
 
 import logging
+import asyncio
 from typing import List, Optional, Dict, Any, Tuple
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -25,71 +26,69 @@ logger = logging.getLogger(__name__)
 
 
 class CompanyInfoService:
-    """종목 정보 조회 및 재무 지표 계산 서비스"""
+    """종목 정보 조회 및 재무 지표 계산 서비스 (최적화 버전)"""
 
     def __init__(self, db: AsyncSession):
         self.db = db
 
     async def get_company_info(self, stock_code: str, user_id: Optional[UUID] = None) -> Dict[str, Any]:
         """
-        종목의 전체 재무 정보 조회
+        종목의 전체 재무 정보 조회 (최적화 버전)
 
-        Args:
-            stock_code: 종목 코드 (6자리)
-            user_id: 사용자 ID (선택, 관심종목 판단용)
+        개선 사항:
+        1. 주가 데이터를 한 번에 조회 (4번 → 1번)
+        2. 재무제표를 JOIN으로 통합 조회 (16번 → 1번)
+        3. 독립적인 쿼리를 병렬 실행 (asyncio.gather)
 
-        Returns:
-            종목 기본정보, 투자지표, 수익지표, 재무비율, 분기별실적, 재무제표, 차트 데이터
         """
         # 1. 기업 정보 조회
         company = await self._get_company(stock_code)
         if not company:
             return None
 
-        # 1-1. 관심종목 여부 확인
-        is_favorite = False
-        if user_id:
-            is_favorite = await self._check_is_favorite(user_id, company.company_id)
-
-        # 2. 최신 주가 정보
-        latest_price = await self._get_latest_price(company.company_id)
-
-        # 3. 기간별 변동률 계산
-        change_rates = await self._calculate_period_change_rates(
-            company.company_id, latest_price
+        # 2. 병렬로 독립적인 데이터 조회
+        (
+            is_favorite,
+            latest_price,
+            price_history_data,
+            financial_statements_data
+        ) = await asyncio.gather(
+            self._check_is_favorite(user_id, company.company_id) if user_id else asyncio.sleep(0, result=False),
+            self._get_latest_price(company.company_id),
+            self._get_price_history_optimized(company.company_id),
+            self._get_financial_statements_with_details(company.company_id, limit=8)
         )
 
-        # 4. 5년 차트 데이터
-        price_history = await self._get_price_history(company.company_id)
+        # 3. 주가 데이터 분석 (최근 50일치에서 추출)
+        change_rates = self._calculate_period_change_rates_optimized(
+            latest_price, price_history_data["recent_prices"]
+        )
 
-        # 5. 최근 8분기 재무제표
-        financial_statements = await self._get_financial_statements(company.company_id, limit=8)
-
-        # 6. 재무제표 파싱 및 지표 계산
+        # 4. 재무제표 데이터 처리
         (
             quarterly_performance,
             income_statements,
             balance_sheets,
             latest_financial_data
-        ) = await self._process_financial_statements(financial_statements)
+        ) = self._process_financial_statements_optimized(financial_statements_data)
 
-        # 7. 투자지표 계산
+        # 5. 투자지표 계산
         investment_indicators = self._calculate_investment_indicators(
             latest_price, latest_financial_data
         )
 
-        # 8. 수익지표 계산
+        # 6. 수익지표 계산
         profitability_indicators = self._calculate_profitability_indicators(
             latest_price, latest_financial_data
         )
 
-        # 9. 재무비율 계산
+        # 7. 재무비율 계산
         financial_ratios = self._calculate_financial_ratios(latest_financial_data)
 
-        # 10. 전일 종가 계산
+        # 8. 전일 종가 계산
         previous_close = self._calculate_previous_close(latest_price)
 
-        # 11. 응답 데이터 조합
+        # 9. 응답 데이터 조합
         return {
             "basic_info": {
                 "company_name": company.company_name,
@@ -117,9 +116,6 @@ class CompanyInfoService:
                 "ceo_name": company.ceo_name,
                 "listed_date": company.est_dt,
                 "industry": company.industry,
-                # # 점수
-                # "momentum_score": company.momentum_score,
-                # "fundamental_score": company.fundamental_score,
                 # 관심종목 여부
                 "is_favorite": is_favorite
             },
@@ -129,30 +125,11 @@ class CompanyInfoService:
             "quarterly_performance": quarterly_performance,
             "income_statements": income_statements,
             "balance_sheets": balance_sheets,
-            "price_history": [
-                {
-                    "date": price.trade_date.isoformat(),
-                    "open": price.open_price,
-                    "high": price.high_price,
-                    "low": price.low_price,
-                    "close": price.close_price,
-                    "volume": price.volume
-                }
-                for price in price_history
-            ]
+            "price_history": price_history_data["chart_data"]
         }
 
     async def search_companies(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
-        """
-        종목 검색 (종목명 또는 종목코드)
-
-        Args:
-            query: 검색어
-            limit: 최대 결과 수
-
-        Returns:
-            검색된 종목 목록
-        """
+        """종목 검색 (종목명 또는 종목코드)"""
         search_query = (
             select(Company)
             .where(
@@ -178,7 +155,7 @@ class CompanyInfoService:
             for company in companies
         ]
 
-    # ==================== Private Methods ====================
+    # ==================== 최적화된 Private Methods ====================
 
     async def _get_company(self, stock_code: str) -> Optional[Company]:
         """기업 정보 조회"""
@@ -197,13 +174,23 @@ class CompanyInfoService:
         result = await self.db.execute(query)
         return result.scalar_one_or_none()
 
-    async def _get_price_history(
+    async def _get_price_history_optimized(
         self,
         company_id: int,
         years: int = 5
-    ) -> List[StockPrice]:
-        """일별 차트 데이터 조회"""
+    ) -> Dict[str, Any]:
+        """
+        주가 데이터 최적화 조회
+
+        개선: 최근 50일치를 한 번에 조회 (기간별 변동률 계산용)
+              + 5년치 차트 데이터 조회
+
+        기존: 4번의 개별 쿼리 (1d, 1w, 1m, 2m)
+        개선: 1번의 쿼리로 모든 데이터 조회
+        """
         start_date = datetime.now().date() - timedelta(days=365 * years)
+
+        # 최근 50일치 + 5년 차트 데이터 조회
         query = (
             select(StockPrice)
             .where(
@@ -212,26 +199,63 @@ class CompanyInfoService:
                     StockPrice.trade_date >= start_date
                 )
             )
-            .order_by(StockPrice.trade_date)
+            .order_by(desc(StockPrice.trade_date))
         )
         result = await self.db.execute(query)
-        return result.scalars().all()
+        all_prices = result.scalars().all()
 
-    async def _get_financial_statements(
+        # 최근 데이터 (변동률 계산용)
+        recent_prices = all_prices[:50] if len(all_prices) > 50 else all_prices
+
+        # 차트 데이터 (시간 순서로 정렬)
+        chart_prices = sorted(all_prices, key=lambda p: p.trade_date)
+
+        return {
+            "recent_prices": recent_prices,
+            "chart_data": [
+                {
+                    "date": price.trade_date.isoformat(),
+                    "open": price.open_price,
+                    "high": price.high_price,
+                    "low": price.low_price,
+                    "close": price.close_price,
+                    "volume": price.volume
+                }
+                for price in chart_prices
+            ]
+        }
+
+    async def _get_financial_statements_with_details(
         self,
         company_id: int,
         limit: int = 8
-    ) -> List[FinancialStatement]:
-        """재무제표 조회 (최근 N개 분기)"""
+    ) -> List[Tuple[FinancialStatement, Optional[IncomeStatement], Optional[BalanceSheet]]]:
+        """
+        재무제표 + 손익계산서 + 재무상태표 통합 조회 (최적화)
+
+        개선: JOIN으로 한 번에 조회
+        기존: 16번의 개별 쿼리 (8개 분기 * 2)
+        개선: 1번의 JOIN 쿼리
+        """
         quarter_priority = case(
-            (FinancialStatement.reprt_code == "11011", 1),  # Q4 (사업보고서)
+            (FinancialStatement.reprt_code == "11011", 1),  # Q4 (=사업보고서)
             (FinancialStatement.reprt_code == "11014", 2),  # Q3
             (FinancialStatement.reprt_code == "11012", 3),  # Q2
             (FinancialStatement.reprt_code == "11013", 4),  # Q1
             else_=5
         )
+
+        # 재무제표와 손익계산서, 재무상태표를 JOIN
         query = (
-            select(FinancialStatement)
+            select(FinancialStatement, IncomeStatement, BalanceSheet)
+            .outerjoin(
+                IncomeStatement,
+                IncomeStatement.stmt_id == FinancialStatement.stmt_id
+            )
+            .outerjoin(
+                BalanceSheet,
+                BalanceSheet.stmt_id == FinancialStatement.stmt_id
+            )
             .where(FinancialStatement.company_id == company_id)
             .order_by(
                 desc(FinancialStatement.bsns_year),
@@ -239,18 +263,32 @@ class CompanyInfoService:
             )
             .limit(limit)
         )
-        result = await self.db.execute(query)
-        return result.scalars().all()
 
-    async def _process_financial_statements(
+        result = await self.db.execute(query)
+        rows = result.all()
+
+        # stmt_id별로 그룹화하여 중복 제거
+        stmt_map = {}
+        for fs, income_item, balance_item in rows:
+            if fs.stmt_id not in stmt_map:
+                stmt_map[fs.stmt_id] = (fs, [], [])
+
+            if income_item and income_item not in stmt_map[fs.stmt_id][1]:
+                stmt_map[fs.stmt_id][1].append(income_item)
+
+            if balance_item and balance_item not in stmt_map[fs.stmt_id][2]:
+                stmt_map[fs.stmt_id][2].append(balance_item)
+
+        return list(stmt_map.values())
+
+    def _process_financial_statements_optimized(
         self,
-        financial_statements: List[FinancialStatement]
+        financial_statements_data: List[Tuple]
     ) -> Tuple[List[Dict], List[Dict], List[Dict], Dict]:
         """
-        재무제표 처리 및 분기별 데이터 생성
+        재무제표 처리 (최적화 버전)
 
-        Returns:
-            (분기별실적, 손익계산서, 재무상태표, 최신재무데이터)
+        개선: 이미 JOIN된 데이터를 사용하므로 추가 DB 조회 불필요
         """
         quarterly_performance = []
         income_statements = []
@@ -264,18 +302,17 @@ class CompanyInfoService:
             "11011": "Q4"
         }
 
-        for idx, fs in enumerate(financial_statements):
+        for idx, (fs, income_items, balance_items) in enumerate(financial_statements_data):
             quarter = quarter_map.get(fs.reprt_code, "")
             period = f"{fs.bsns_year}{quarter}"
 
             # 손익계산서 파싱
-            income_data = await self._parse_income_statement(fs.stmt_id)
+            income_data = self._parse_income_statement_from_items(income_items)
 
             # 재무상태표 파싱
-            balance_data = await self._parse_balance_sheet(fs.stmt_id)
+            balance_data = self._parse_balance_sheet_from_items(balance_items)
 
-            # 최신 재무 데이터 저장 (지표 계산용)
-            # 데이터가 있는 첫 번째 분기를 사용 (미공시 분기 건너뛰기)
+            # 최신 재무 데이터 저장
             if not latest_financial_data and (income_data.get("revenue") or balance_data.get("total_equity")):
                 latest_financial_data = {**income_data, **balance_data}
 
@@ -285,9 +322,9 @@ class CompanyInfoService:
             )
 
             # 전분기 대비 성장률 계산
-            if idx < len(financial_statements) - 1:
-                prev_fs = financial_statements[idx + 1]
-                prev_income_data = await self._parse_income_statement(prev_fs.stmt_id)
+            if idx < len(financial_statements_data) - 1:
+                prev_fs, prev_income_items, prev_balance_items = financial_statements_data[idx + 1]
+                prev_income_data = self._parse_income_statement_from_items(prev_income_items)
                 growth_rates = self._calculate_growth_rates(income_data, prev_income_data)
                 performance.update(growth_rates)
 
@@ -313,12 +350,8 @@ class CompanyInfoService:
 
         return quarterly_performance, income_statements, balance_sheets, latest_financial_data
 
-    async def _parse_income_statement(self, stmt_id: int) -> Dict[str, Optional[int]]:
-        """손익계산서 항목 파싱"""
-        query = select(IncomeStatement).where(IncomeStatement.stmt_id == stmt_id)
-        result = await self.db.execute(query)
-        items = result.scalars().all()
-
+    def _parse_income_statement_from_items(self, items: List[IncomeStatement]) -> Dict[str, Optional[int]]:
+        """손익계산서 항목 파싱 (items 리스트로부터)"""
         data = {
             "revenue": None,
             "cost_of_sales": None,
@@ -344,12 +377,8 @@ class CompanyInfoService:
 
         return data
 
-    async def _parse_balance_sheet(self, stmt_id: int) -> Dict[str, Optional[int]]:
-        """재무상태표 항목 파싱"""
-        query = select(BalanceSheet).where(BalanceSheet.stmt_id == stmt_id)
-        result = await self.db.execute(query)
-        items = result.scalars().all()
-
+    def _parse_balance_sheet_from_items(self, items: List[BalanceSheet]) -> Dict[str, Optional[int]]:
+        """재무상태표 항목 파싱 (items 리스트로부터)"""
         data = {
             "total_assets": None,
             "total_liabilities": None,
@@ -374,6 +403,61 @@ class CompanyInfoService:
                 data["current_liabilities"] = amount
 
         return data
+
+    def _calculate_period_change_rates_optimized(
+        self,
+        latest_price: Optional[StockPrice],
+        recent_prices: List[StockPrice]
+    ) -> Dict[str, Optional[float]]:
+        """
+        기간별 변동률 계산 (최적화 버전)
+
+        개선: 이미 조회된 최근 50일 데이터에서 추출
+        기존: 4번의 개별 DB 조회
+        개선: 메모리에서 인덱스로 접근
+        """
+        if not latest_price or not latest_price.close_price or not recent_prices:
+            return {
+                "1d_change": None,
+                "1w_change": None,
+                "1m_change": None,
+                "2m_change": None,
+                "1d_rate": None,
+                "1w_rate": None,
+                "1m_rate": None,
+                "2m_rate": None
+            }
+
+        current_price = latest_price.close_price
+
+        # 인덱스로 접근 (0번이 최신, 1번이 1일 전, ...)
+        price_1d = recent_prices[1] if len(recent_prices) > 1 else None
+        price_1w = recent_prices[5] if len(recent_prices) > 5 else None
+        price_1m = recent_prices[22] if len(recent_prices) > 22 else None
+        price_2m = recent_prices[44] if len(recent_prices) > 44 else None
+
+        # 변동량 계산
+        change_vs_1d = self._calculate_change_amount(current_price, price_1d)
+        change_vs_1w = self._calculate_change_amount(current_price, price_1w)
+        change_vs_1m = self._calculate_change_amount(current_price, price_1m)
+        change_vs_2m = self._calculate_change_amount(current_price, price_2m)
+
+        # 변동률 계산
+        change_rate_1d = self._calculate_change_rate(current_price, price_1d.close_price if price_1d else None)
+        change_rate_1w = self._calculate_change_rate(current_price, price_1w.close_price if price_1w else None)
+        change_rate_1m = self._calculate_change_rate(current_price, price_1m.close_price if price_1m else None)
+        change_rate_2m = self._calculate_change_rate(current_price, price_2m.close_price if price_2m else None)
+
+        return {
+            "1d_change": change_vs_1d,
+            "1w_change": change_vs_1w,
+            "1m_change": change_vs_1m,
+            "2m_change": change_vs_2m,
+            "1d_rate": change_rate_1d,
+            "1w_rate": change_rate_1w,
+            "1m_rate": change_rate_1m,
+            "2m_rate": change_rate_2m
+        }
 
     def _calculate_quarterly_performance(
         self,
@@ -450,21 +534,14 @@ class CompanyInfoService:
             revenue = financial_data.get("revenue")
             total_equity = financial_data.get("total_equity")
 
-            # PER = 시가총액 / 순이익
             if net_income and net_income != 0:
                 per = round(market_cap / net_income, 2)
 
-            # PSR = 시가총액 / 매출액
             if revenue and revenue != 0:
                 psr = round(market_cap / revenue, 2)
 
-            # PBR = 시가총액 / 자본총계
             if total_equity and total_equity != 0:
                 pbr = round(market_cap / total_equity, 2)
-
-            # PCR = 시가총액 / 영업현금흐름 (데이터 없음)
-            # if operating_cf and operating_cf != 0:
-            #     pcr = round(market_cap / operating_cf, 2)
 
         return {
             "per": per,
@@ -491,19 +568,15 @@ class CompanyInfoService:
         if latest_price and latest_price.listed_shares and latest_price.listed_shares != 0:
             listed_shares = latest_price.listed_shares
 
-            # EPS = 당기순이익 / 발행주식수
             if net_income:
                 eps = round(net_income / listed_shares, 2)
 
-            # BPS = 자본총계 / 발행주식수
             if total_equity:
                 bps = round(total_equity / listed_shares, 2)
 
-        # ROE = 당기순이익 / 자본총계 × 100
         if net_income and total_equity and total_equity != 0:
             roe = round((net_income / total_equity) * 100, 2)
 
-        # ROA = 당기순이익 / 자산총계 × 100
         if net_income and total_assets and total_assets != 0:
             roa = round((net_income / total_assets) * 100, 2)
 
@@ -527,11 +600,9 @@ class CompanyInfoService:
         current_assets = financial_data.get("current_assets")
         current_liabilities = financial_data.get("current_liabilities")
 
-        # 부채비율 = 부채총계 / 자본총계 × 100
         if total_liabilities and total_equity and total_equity != 0:
             debt_ratio = round((total_liabilities / total_equity) * 100, 2)
 
-        # 유동비율 = 유동자산 / 유동부채 × 100
         if current_assets and current_liabilities and current_liabilities != 0:
             current_ratio = round((current_assets / current_liabilities) * 100, 2)
 
@@ -540,104 +611,12 @@ class CompanyInfoService:
             "current_ratio": current_ratio
         }
 
-    async def _calculate_period_change_rates(
-        self,
-        company_id: int,
-        latest_price: Optional[StockPrice]
-    ) -> Dict[str, Optional[float]]:
-        """
-        기간별 변동률 계산
-
-        Args:
-            company_id: 회사 ID
-            latest_price: 최신 주가 정보
-
-        Returns:
-            기간별 변동률 딕셔너리 (1d, 1w, 1m, 2m)
-        """
-        if not latest_price or not latest_price.close_price:
-            return {
-                "1d_change": None,
-                "1w_change": None,
-                "1m_change": None,
-                "2m_change": None,
-                "1d_rate": None,
-                "1w_rate": None,
-                "1m_rate": None,
-                "2m_rate": None
-            }
-
-        current_price = latest_price.close_price
-
-        # 각 기간별 가격 조회 (거래일 기준)
-        price_1d = await self._get_price_n_trading_days_ago(company_id, 1)
-        price_1w = await self._get_price_n_trading_days_ago(company_id, 5)  # 5 거래일 = 1주
-        price_1m = await self._get_price_n_trading_days_ago(company_id, 22)  # 22 거래일 ≈ 1개월
-        price_2m = await self._get_price_n_trading_days_ago(company_id, 44)  # 44 거래일 ≈ 2개월
-
-        # 변동량 계산
-        change_vs_1d = self._calculate_change_amount(current_price, price_1d)
-        change_vs_1w = self._calculate_change_amount(current_price, price_1w)
-        change_vs_1m = self._calculate_change_amount(current_price, price_1m)
-        change_vs_2m = self._calculate_change_amount(current_price, price_2m)
-
-        # 변동률 계산
-        change_rate_1d = self._calculate_change_rate(current_price, price_1d.close_price if price_1d else None)
-        change_rate_1w = self._calculate_change_rate(current_price, price_1w.close_price if price_1w else None)
-        change_rate_1m = self._calculate_change_rate(current_price, price_1m.close_price if price_1m else None)
-        change_rate_2m = self._calculate_change_rate(current_price, price_2m.close_price if price_2m else None)
-
-        return {
-            "1d_change": change_vs_1d,
-            "1w_change": change_vs_1w,
-            "1m_change": change_vs_1m,
-            "2m_change": change_vs_2m,
-            "1d_rate": change_rate_1d,
-            "1w_rate": change_rate_1w,
-            "1m_rate": change_rate_1m,
-            "2m_rate": change_rate_2m
-        }
-
-    async def _get_price_n_trading_days_ago(
-        self,
-        company_id: int,
-        trading_days: int
-    ) -> Optional[StockPrice]:
-        """
-        N 거래일 전 주가 조회
-
-        Args:
-            company_id: 회사 ID
-            trading_days: 거래일 수
-
-        Returns:
-            N 거래일 전 주가 정보
-        """
-        query = (
-            select(StockPrice)
-            .where(StockPrice.company_id == company_id)
-            .order_by(desc(StockPrice.trade_date))
-            .offset(trading_days)  # N번째 건너뛰기
-            .limit(1)
-        )
-        result = await self.db.execute(query)
-        return result.scalar_one_or_none()
-
     def _calculate_change_rate(
         self,
         current_price: Optional[int],
         past_price: Optional[int]
     ) -> Optional[float]:
-        """
-        변동률 계산
-
-        Args:
-            current_price: 현재 가격
-            past_price: 과거 가격
-
-        Returns:
-            변동률 (%)
-        """
+        """변동률 계산"""
         if not current_price or not past_price or past_price == 0:
             return None
 
@@ -660,22 +639,13 @@ class CompanyInfoService:
         current_price: Optional[int],
         past_price: Optional[StockPrice]
     ) -> Optional[int]:
-        """변동량 계산 (과거 데이터 없으면 None)"""
+        """변동량 계산"""
         if current_price is None or past_price is None or past_price.close_price is None:
             return None
         return current_price - past_price.close_price
 
     async def _check_is_favorite(self, user_id: UUID, company_id: int) -> bool:
-        """
-        관심종목 여부 확인
-
-        Args:
-            user_id: 사용자 ID
-            company_id: 회사 ID
-
-        Returns:
-            관심종목 여부
-        """
+        """관심종목 여부 확인"""
         query = select(UserFavoriteStock).where(
             and_(
                 UserFavoriteStock.user_id == user_id,
